@@ -219,12 +219,11 @@ table.full td.nowrap{white-space:nowrap;}
       <button class="btn ghost" id="todayBtn">回到今天</button>
       <label class="switch"><input type="checkbox" id="autoHealth">按日期规则重算状态</label>
       <button class="btn" id="exportBtn">导出 Excel（带颜色）</button>
-      <button class="btn ghost" id="addBtn">＋ 新增项目</button>
-      <button class="btn ghost" id="syncBtn" title="丢弃本机草稿，重新拉取 data.json">重新载入数据</button>
-      <button class="btn ghost" id="publishBtn" title="下载 data.json，上传到仓库根目录即全员可见">导出 data.json（发布）</button>
-      <button class="btn ghost" id="importBtn" title="导入他人发来的 data.json">导入 JSON</button>
+      <button class="btn" id="addBtn">＋ 新增项目</button>
+      <button class="btn ghost" id="syncBtn" title="重新从云端拉取">重新载入</button>
+      <button class="btn ghost" id="importBtn" title="从 JSON 文件批量导入并同步到云端（需口令）">导入 JSON</button>
       <input type="file" id="importFile" accept=".json,application/json" hidden>
-      <button class="btn ghost" id="resetBtn">还原原表</button>
+      <button class="btn ghost" id="editAuthBtn">🔒 输入口令编辑</button>
       <span class="msg" id="editHint"></span>
     </div>
     <div class="legend">
@@ -255,8 +254,8 @@ table.full td.nowrap{white-space:nowrap;}
 </section>
 
 <div class="notes">
-  <div><b>数据怎么共享</b>：页面打开时读取仓库根目录的 <b>data.json</b>，所有人看到的都是同一份。页面里的新增/修改/删除先存本机草稿（进度条旁会显示「本机未发布」），点「导出 data.json（发布）」下载文件，到 GitHub 仓库覆盖同名文件提交，几十秒后所有人刷新即可看到最新。</div>
-  <div><b>本机多于云端时</b>：如果本机曾离线改过、条数比 data.json 多，页面会保留本机这份并提示未发布，点「导出 data.json（发布）」上传即可，不会被云端冲掉。</div>
+  <div><b>多人实时协作</b>：数据保存在云端数据库，打开页面自动同步；同事新增、修改、删除后，你的页面会在几秒内自动刷新，无需再导出/上传文件。首次编辑时点右上角「输入口令编辑」，口令向管理员获取；未解锁时为只读。</div>
+  <div><b>断网兜底</b>：网络异常时页面显示最近一次本机缓存（只读），恢复网络后点「重新载入」即可；实时同步以云端为准，同一行若两人同时编辑，后保存的内容会覆盖先保存的。</div>
   <div><b>数据口径</b>：内容按全项目部项目跟踪总览表逐格录入，健康状态默认沿用原表标记；勾选「按日期规则重算状态」后改为自动判定——无计划完成日期判绿，距完成 ≤3 天且进度 &lt;100% 判红，≤7 天判黄，其余判绿，已过期为红。</div>
   <div><b>导出的 Excel</b>：导出为带底色的 .xls 快照（Excel / WPS 可直接打开），只含项目明细，不含甘特图。</div>
   <div><b>遮档说明</b>：原表中「主要风险/卡点」第 1 行有一段被行高遮挡、日期列（立项会 / 设计评审 / 试产准备会）全为空，已按可见内容录入。</div>
@@ -281,8 +280,9 @@ table.full td.nowrap{white-space:nowrap;}
   </div>
 </div>
 
+<script src="supabase.min.js"></script>
 <script>
-/* ===== 数据：全项目部项目跟踪总览（10 条，字段与原表一致） ===== */
+/* ===== 数据：全项目部项目跟踪总览（内置兜底 10 条，正常以云端为准） ===== */
 var DATA = [
   {no:1, code:"BJJA01D26195", name:"国内版6.25MWH集装箱", cust:"晶澳", model:"1.56MW/6.25MWH 储能直流集装箱（国标）",
    mode:"自研", biz:"朱申权", pm:"朱进立", stage:"设计开发", pri:"S", start:"2026-09-17", end:"2026-11-04",
@@ -361,8 +361,9 @@ function computedHealth(p){
 }
 function statusOf(p, auto){
   if(!auto){
-    var k = p.health.indexOf("红") === 0 ? "red" : (p.health.indexOf("黄") === 0 ? "yellow" : "green");
-    return {key:k, label:p.health};
+    var h = p.health || "";
+    var k = h.indexOf("红") === 0 ? "red" : (h.indexOf("黄") === 0 ? "yellow" : "green");
+    return {key:k, label:h || "未标注"};
   }
   return computedHealth(p);
 }
@@ -712,23 +713,79 @@ function fillYearMonth(){
   selM.value = state.month || "";
 }
 
-/* ===== 数据源：仓库同目录 data.json（GitHub Pages 同源读取，无需数据库） ===== */
-var DB = { url: "data.json", online: false, busy: 0 };
-var SYNC_TXT = "正在载入数据…";
+/* ===== 数据源：Supabase 实时数据库 ===== */
+var SB_URL = "https://suywgurhfbiihjdsfure.supabase.co";
+var SB_KEY = "sb_publishable_NujW_Kv_UXBOFJF6ZN_Izw_Ae81Psfs";
+var EDIT_CODE_KEY = "pt-board-edit-code";
+var sb = null;
+var editCode = "";
+try { editCode = sessionStorage.getItem(EDIT_CODE_KEY) || ""; } catch(e) {}
+var cloud = { online:false, realtime:false, loading:false, channel:null };
+var SYNC_TXT = "正在连接云端…";
 function setSync(t){ SYNC_TXT = t; updateEditHint(); }
-function dbLoadAll(){
-  DB.busy++;
-  return fetch(DB.url + "?t=" + Date.now(), { cache: "no-store" }).then(function(r){
-    DB.busy--;
+function normalizeProject(p){
+  if(!p || typeof p !== "object") return null;
+  if(typeof FIELDS !== "undefined" && FIELDS && FIELDS.forEach){
+    FIELDS.forEach(function(f){ var k = f.k || f; if(p[k] === undefined || p[k] === null) p[k] = ""; });
+  }
+  ["uid","no","parallel"].forEach(function(k){ if(p[k] === undefined || p[k] === null) p[k] = ""; });
+  if(p.no === "" || p.no === null || p.no === undefined) p.no = 0;
+  if(!p.uid){
+    p.uid = (p.code ? String(p.code) : "r" + p.no) + "-" + Math.random().toString(36).slice(2,7);
+  }
+  return p;
+}
+function rowToProject(row){ return (row && row.payload) ? normalizeProject(row.payload) : null; }
+function projectToRow(p){ return { key: keyOf(p), payload: p }; }
+function applyEditHeader(){
+  try{
+    if(sb && sb.rest && sb.rest.headers) sb.rest.headers["x-edit-code"] = editCode || "";
+  }catch(e){}
+}
+function requireEditCode(){
+  if(editCode){ applyEditHeader(); return true; }
+  var code = window.prompt("当前为只读。请输入编辑口令：");
+  if(code == null) return false;
+  editCode = code.trim();
+  try{ sessionStorage.setItem(EDIT_CODE_KEY, editCode); }catch(e){}
+  applyEditHeader(); updateEditHint();
+  return true;
+}
+function lockEdit(){
+  editCode = "";
+  try{ sessionStorage.removeItem(EDIT_CODE_KEY); }catch(e){}
+  applyEditHeader(); updateEditHint();
+}
+function handleWriteError(e){
+  var msg = String((e && e.message) || e);
+  if(/RLS|row-level|policy|401|403|permission|JWT/i.test(msg)){
+    editCode = "";
+    try{ sessionStorage.removeItem(EDIT_CODE_KEY); }catch(_){}
+    applyEditHeader(); updateEditHint();
+    alert("保存失败：编辑口令不正确或无写入权限，已锁定为只读，请重新输入正确口令。");
+  }else{
+    alert("云端保存失败：" + msg.slice(0,160) + "\n列表将重新与云端对齐。");
+  }
+  cloudLoad();
+}
+function cloudUpsert(p){
+  applyEditHeader();
+  return sb.from("projects").upsert(projectToRow(p), { onConflict:"key" });
+}
+function cloudRemove(uid){
+  applyEditHeader();
+  return sb.from("projects").delete().eq("key", uid);
+}
+/* 首次加载云端为空时，用仓库 data.json 兜底播种 */
+function fetchSeedJson(){
+  return fetch("data.json?t=" + Date.now(), { cache:"no-store" }).then(function(r){
     if(!r.ok) throw new Error("HTTP " + r.status);
     return r.json();
-  }, function(e){ DB.busy--; throw e; }).then(function(j){
+  }).then(function(j){
     var arr = Array.isArray(j) ? j : (j && Array.isArray(j.projects) ? j.projects : null);
-    if(!arr) throw new Error("data.json 不是项目数组");
-    return arr.map(function(p){ return { payload: p }; });
-  });
+    return arr || [];
+  }).catch(function(){ return []; });
 }
-/* 页面内编辑只写本机草稿；发布靠「导出 data.json」后上传仓库 */
 function keyOf(p){
   if(!p.uid){
     p.uid = (p.code ? String(p.code) : "r" + (p.no || 0)) + "-" + Math.random().toString(36).slice(2, 7);
@@ -744,10 +801,9 @@ function sortByNo(){
   });
 }
 
-/* ===== 本机草稿缓存（离线兜底） + 云端 = 仓库 data.json ===== */
-var KEY = "pt-board-data-v1";     // 本机草稿（未发布的修改）
-var ORIGINAL = null;              // 内置原表，最后兜底
-var DIRTY = false;                // 本机是否有未发布的修改
+/* ===== 本机缓存（离线只读兜底） ===== */
+var KEY = "pt-board-data-v1";
+var ORIGINAL = null;
 function saveLocal(){
   try{ localStorage.setItem(KEY, JSON.stringify(DATA)); }catch(e){}
 }
@@ -759,101 +815,128 @@ function readLocal(){
   return null;
 }
 function clearLocal(){ try{ localStorage.removeItem(KEY); }catch(e){} }
-function saveData(){
-  saveLocal();
-  DIRTY = true;
-  updateEditHint();
+function saveData(){ saveLocal(); }
+
+async function cloudLoad(){
+  if(!sb || cloud.loading) return;
+  cloud.loading = true;
+  setSync("正在从云端读取…");
+  try{
+    var res = await sb.from("projects").select("*").order("id",{ascending:true});
+    if(res.error) throw res.error;
+    var arr = (res.data || []).map(rowToProject).filter(Boolean);
+    if(!arr.length){
+      var seed = await fetchSeedJson();
+      if(seed.length) arr = seed;
+    }
+    if(arr.length){
+      DATA = arr; ensureUids(); sortByNo(); saveLocal();
+    }
+    cloud.online = true;
+    refreshSelects();
+    buildRange();
+    render();
+    setSync(cloud.realtime ? "实时同步中" : "已连接云端");
+  }catch(e){
+    cloud.online = false;
+    var cache = readLocal();
+    if(cache){ DATA = cache; ensureUids(); sortByNo(); refreshSelects(); buildRange(); render(); }
+    setSync("云端连接失败，显示本机缓存（只读）：" + String(e.message || e).slice(0, 28));
+  }finally{
+    cloud.loading = false;
+    updateEditHint();
+  }
 }
-function applyRows(rows){
-  DATA = rows.map(function(r){ return r.payload; });
-  ensureUids();
-  sortByNo();
+
+function subscribeCloud(){
+  if(!sb || cloud.channel) return;
+  cloud.channel = sb.channel("board-projects")
+    .on("postgres_changes", { event:"*", schema:"public", table:"projects" }, function(payload){
+      var ev = payload.eventType;
+      if(ev === "INSERT" || ev === "UPDATE"){
+        var p = rowToProject(payload.new);
+        if(!p) return;
+        var uid = keyOf(p), idx = -1;
+        for(var i=0;i<DATA.length;i++){ if(keyOf(DATA[i]) === uid){ idx = i; break; } }
+        if(idx >= 0) DATA[idx] = p; else DATA.push(p);
+      }else if(ev === "DELETE"){
+        var k = (payload.old && (payload.old.key || payload.old.uid)) || "";
+        var before = DATA.length;
+        if(k){ DATA = DATA.filter(function(q){ return keyOf(q) !== k; }); }
+        if(!k || DATA.length === before){ cloudLoad(); return; }
+      }
+      ensureUids(); sortByNo(); saveLocal();
+      refreshSelects(); buildRange(); render();
+      setSync("实时同步中 · 最近更新 " + new Date().toLocaleTimeString());
+      updateEditHint();
+    })
+    .subscribe(function(status){
+      if(status === "SUBSCRIBED"){ cloud.realtime = true; setSync("实时同步中"); }
+      else if(status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED"){ cloud.realtime = false; }
+      updateEditHint();
+    });
 }
+
 function loadData(){
   ORIGINAL = JSON.parse(JSON.stringify(DATA));   // 内置原表，仅作最后兜底
-  var draft = readLocal();                       // 先取本机草稿（可能比云端新，比如之前离线新增的）
-  if(draft){ DATA = JSON.parse(JSON.stringify(draft)); DIRTY = true; }
+  var cache = readLocal();
+  if(cache && cache.length) DATA = JSON.parse(JSON.stringify(cache));
   ensureUids();
   sortByNo();
   updateEditHint();
-  reloadCloud(true);
+  initCloud();
 }
-/* 方案A：云端（仓库 data.json）优先。打开即拉 data.json，作为唯一权威数据源；
-   本机草稿只在其条数更多时才顶上来，避免把本机多出来的数据冲掉 */
-function reloadCloud(initial){
-  setSync("正在载入 data.json…");
-  dbLoadAll().then(function(rows){
-    var remote = rows.map(function(r){ return r.payload; });
-    var draft = readLocal();
-    if(draft && draft.length > remote.length){
-      DATA = JSON.parse(JSON.stringify(draft));      // 本机多于云端：保留本机，提示去发布
-      DIRTY = true;
-      setSync("本机 " + DATA.length + " 条 · 云端 " + remote.length + " 条，未发布 → 请导出 data.json 发布");
-    }else{
-      DATA = JSON.parse(JSON.stringify(remote));
-      ensureUids(); sortByNo();
-      if(draft) clearLocal();
-      DIRTY = false;
-      setSync("已载入 data.json");
-    }
-    DB.online = true;
-    if(!initial){ state.cust = state.pm = state.stage = state.pri = state.year = state.month = ""; }
-    refreshSelects();
-    buildRange();
-    render();
-    updateEditHint();
-  }).catch(function(e){
-    DB.online = false;
-    var draft = readLocal();
-    if(draft) DATA = JSON.parse(JSON.stringify(draft));
-    ensureUids();
-    sortByNo();
-    refreshSelects();
-    buildRange();
-    render();
-    setSync("未取到 data.json（" + String(e.message || e).slice(0, 20) + "）· 当前用本机数据");
-  });
+
+async function initCloud(){
+  if(!window.supabase){ setSync("实时组件未加载，使用本机数据"); return; }
+  try{
+    sb = supabase.createClient(SB_URL, SB_KEY, {
+      auth: { persistSession:false },
+      realtime: { params: { eventsPerSecond:20 } }
+    });
+    applyEditHeader();
+    await cloudLoad();
+    subscribeCloud();
+  }catch(e){
+    setSync("云端初始化失败：" + String(e.message || e).slice(0, 40));
+  }
 }
-/* 导出 data.json：下载后上传到仓库根目录覆盖同名文件，全员刷新即看到最新 */
-function publishJson(){
-  var json = JSON.stringify(DATA, null, 2);
-  var blob = new Blob([json], { type: "application/json" });
-  var a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "data.json";
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(function(){ URL.revokeObjectURL(a.href); }, 3000);
-  setSync("已导出 data.json · 上传到仓库根目录即全员可见");
-}
-/* 导入本地 JSON（换成别人发来的那份，或恢复历史版本） */
+
+function reloadCloud(){ cloudLoad(); }
+/* 导入本地 JSON 并批量同步到云端（同 key 覆盖，不删除其他记录） */
 function importJson(file){
+  if(!requireEditCode()) return;
   var fr = new FileReader();
   fr.onload = function(){
+    var arr;
     try{
       var j = JSON.parse(String(fr.result));
-      var arr = Array.isArray(j) ? j : (j && Array.isArray(j.projects) ? j.projects : null);
+      arr = Array.isArray(j) ? j : (j && Array.isArray(j.projects) ? j.projects : null);
       if(!arr || !arr.length) throw new Error("不是项目数组");
-      DATA = JSON.parse(JSON.stringify(arr));
-      ensureUids(); sortByNo();
-      saveData();
-      refreshSelects(); buildRange(); render();
-      setSync("已导入（本机草稿）· 需导出 data.json 发布");
-    }catch(e){
-      alert("导入失败：" + String(e.message || e));
-    }
+    }catch(e){ alert("导入失败：" + String(e.message || e)); return; }
+    if(!confirm("将把 " + arr.length + " 条写入云端（同编号覆盖，不删除其他记录），继续？")) return;
+    arr.forEach(function(p){ if(!p.uid) keyOf(p); });
+    DATA = JSON.parse(JSON.stringify(arr));
+    ensureUids(); sortByNo(); saveLocal();
+    refreshSelects(); buildRange(); render();
+    setSync("正在批量同步到云端…");
+    applyEditHeader();
+    var rows = DATA.map(projectToRow);
+    sb.from("projects").upsert(rows, { onConflict:"key" }).then(function(res){
+      if(res.error) throw res.error;
+      setSync("已导入并同步 " + DATA.length + " 条 · " + new Date().toLocaleTimeString());
+    }).catch(function(e){ handleWriteError(e); });
   };
   fr.readAsText(file, "utf-8");
-}
-function afterWrite(promise, label){
-  setSync(label || "已存本机草稿 · 导出 data.json 上传仓库后全员可见");
 }
 function updateEditHint(){
   var h = el("editHint");
   if(!h) return;
-  h.textContent = SYNC_TXT + " · " + DATA.length + " 条" + (DIRTY ? " · 本机未发布" : "");
-  h.className = "msg" + (DIRTY ? " off" : (DB.online ? " on" : " off"));
+  var mode = editCode ? "可编辑" : "只读（点右侧按钮输入口令）";
+  h.textContent = SYNC_TXT + " · " + DATA.length + " 条 · " + mode;
+  h.className = "msg " + ((cloud.online || cloud.realtime) ? "on" : "off");
+  var b = el("editAuthBtn");
+  if(b) b.textContent = editCode ? "🔓 已解锁 · 点击锁定" : "🔒 输入口令编辑";
 }
 
 /* ===== 编辑 / 删除 ===== */
@@ -913,6 +996,7 @@ function fieldsHtml(p){
   }).join("");
 }
 function openEditor(p){
+  if(!requireEditCode()) return;
   editing = p || null;
   el("mTitle").textContent = p ? "修改项目" : "新增项目";
   el("mSub").textContent = p ? (p.code + " · " + p.name) : "保存后进入明细与甘特";
@@ -924,6 +1008,7 @@ function openEditor(p){
 }
 function closeEditor(){ el("modal").hidden = true; editing = null; }
 function saveEditor(){
+  if(!requireEditCode()) return;
   var vals = {};
   el("mBody").querySelectorAll("[data-k]").forEach(function(inp){
     var k = inp.getAttribute("data-k"), v = inp.value.trim();
@@ -946,40 +1031,37 @@ function saveEditor(){
   }
   closeEditor();
   saveData();
-  afterWrite(null, "已存本机草稿 · 导出 data.json 上传仓库后全员可见");
   refreshSelects();
   buildRange();
   render();
   updateViewHint();
+  var saved = target;
+  setSync("正在保存到云端…");
+  cloudUpsert(saved).then(function(res){
+    if(res && res.error) throw res.error;
+    setSync("已同步到云端 · " + new Date().toLocaleTimeString());
+  }).catch(handleWriteError);
 }
 function deleteRow(p){
   if(!p) return;
-  if(!confirm("确认删除「" + (p.name || p.code) + "」？删除只写本机草稿，导出 data.json 上传仓库后其他人才看不到。")) return;
+  if(!requireEditCode()) return;
+  var uid = keyOf(p);
+  if(!confirm("确认删除「" + (p.name || p.code) + "」？删除会立即同步到云端，所有人都看不到。")) return;
   DATA = DATA.filter(function(q){ return q !== p; });
   closeEditor();
   saveData();
-  afterWrite(null, "已在本机删除 · 发布后全员生效");
   refreshSelects();
   buildRange();
   render();
   updateViewHint();
+  setSync("正在从云端删除…");
+  cloudRemove(uid).then(function(res){
+    if(res && res.error) throw res.error;
+    setSync("删除已同步 · " + new Date().toLocaleTimeString());
+  }).catch(handleWriteError);
 }
 function findRow(key){
   return DATA.filter(function(p){ return (p.code || String(p.no)) === key; })[0];
-}
-function resetData(){
-  if(!confirm("还原为最初录入的原表数据？会清掉本机草稿，需重新导出 data.json 发布才影响他人。")) return;
-  clearLocal();
-  if(ORIGINAL) DATA = JSON.parse(JSON.stringify(ORIGINAL));
-  ensureUids();
-  state.cust = state.pm = state.stage = state.pri = state.year = state.month = "";
-  DIRTY = false;
-  saveLocal();
-  setSync("已还原内置原表（未发布）");
-  refreshSelects();
-  buildRange();
-  render();
-  updateViewHint();
 }
 
 /* ===== 导出（HTML 版 .xls，带底色） ===== */
@@ -1096,24 +1178,22 @@ el("todayBtn").addEventListener("click", function(){
 });
 el("exportBtn").addEventListener("click", exportExcel);
 el("addBtn").addEventListener("click", function(){ openEditor(null); });
-el("resetBtn").addEventListener("click", resetData);
-el("syncBtn").addEventListener("click", function(){
-  if(DIRTY && !confirm("将丢弃本机未发布的修改，重新拉取 data.json，继续吗？")) return;
-  clearLocal(); DIRTY = false;
-  reloadCloud(false);
+el("syncBtn").addEventListener("click", function(){ reloadCloud(); });
+el("editAuthBtn").addEventListener("click", function(){
+  if(editCode){ if(confirm("锁定编辑？锁定后其他人仍可查看，本机需重新输入口令才能修改。")) lockEdit(); }
+  else { requireEditCode(); }
 });
-el("publishBtn").addEventListener("click", publishJson);
 el("importBtn").addEventListener("click", function(){ el("importFile").click(); });
 el("importFile").addEventListener("change", function(e){
   if(e.target.files && e.target.files[0]) importJson(e.target.files[0]);
   e.target.value = "";
 });
+/* 实时订阅会自动推送他人改动；窗口重新获得焦点时仅在连接异常的情况下补拉一次 */
 var lastFocusSync = Date.now();
 window.addEventListener("focus", function(){
   if(Date.now() - lastFocusSync < 15000) return;
   lastFocusSync = Date.now();
-  if(DB.busy || DIRTY) return;   // 本机有未发布修改时不去动数据
-  reloadCloud(false);
+  if(!cloud.realtime && !cloud.loading) reloadCloud();
 });
 el("mSave").addEventListener("click", saveEditor);
 el("mCancel").addEventListener("click", closeEditor);
