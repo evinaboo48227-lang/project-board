@@ -220,7 +220,10 @@ table.full td.nowrap{white-space:nowrap;}
       <label class="switch"><input type="checkbox" id="autoHealth">按日期规则重算状态</label>
       <button class="btn" id="exportBtn">导出 Excel（带颜色）</button>
       <button class="btn ghost" id="addBtn">＋ 新增项目</button>
-      <button class="btn ghost" id="syncBtn">从云端刷新</button>
+      <button class="btn ghost" id="syncBtn" title="丢弃本机草稿，重新拉取 data.json">重新载入数据</button>
+      <button class="btn ghost" id="publishBtn" title="下载 data.json，上传到仓库根目录即全员可见">导出 data.json（发布）</button>
+      <button class="btn ghost" id="importBtn" title="导入他人发来的 data.json">导入 JSON</button>
+      <input type="file" id="importFile" accept=".json,application/json" hidden>
       <button class="btn ghost" id="resetBtn">还原原表</button>
       <span class="msg" id="editHint"></span>
     </div>
@@ -252,7 +255,8 @@ table.full td.nowrap{white-space:nowrap;}
 </section>
 
 <div class="notes">
-  <div><b>并行项目</b>：自动计算——同一项目经理、且项目起止区间与本人重叠的其他项目数量，明细列与甘特征标同步；无计划日期不参与统计。修改/删除/新增都会写入云端数据库，所有人打开看到的是同一份数据；断网时先存本机缓存，联网后点「从云端刷新」再拉一次。</div>
+  <div><b>数据怎么共享</b>：页面打开时读取仓库根目录的 <b>data.json</b>，所有人看到的都是同一份。页面里的新增/修改/删除先存本机草稿（进度条旁会显示「本机未发布」），点「导出 data.json（发布）」下载文件，到 GitHub 仓库覆盖同名文件提交，几十秒后所有人刷新即可看到最新。</div>
+  <div><b>本机多于云端时</b>：如果本机曾离线改过、条数比 data.json 多，页面会保留本机这份并提示未发布，点「导出 data.json（发布）」上传即可，不会被云端冲掉。</div>
   <div><b>数据口径</b>：内容按全项目部项目跟踪总览表逐格录入，健康状态默认沿用原表标记；勾选「按日期规则重算状态」后改为自动判定——无计划完成日期判绿，距完成 ≤3 天且进度 &lt;100% 判红，≤7 天判黄，其余判绿，已过期为红。</div>
   <div><b>导出的 Excel</b>：导出为带底色的 .xls 快照（Excel / WPS 可直接打开），只含项目明细，不含甘特图。</div>
   <div><b>遮档说明</b>：原表中「主要风险/卡点」第 1 行有一段被行高遮挡、日期列（立项会 / 设计评审 / 试产准备会）全为空，已按可见内容录入。</div>
@@ -708,63 +712,23 @@ function fillYearMonth(){
   selM.value = state.month || "";
 }
 
-/* ===== 云端数据库（Supabase REST） ===== */
-var DB = {
-  url: "https://suywgurhfbiihjdsfure.supabase.co",
-  key: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InN1eXdndXJoZmJpaWhqZHNmdXJlIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ0Njg3ODcsImV4cCI6MjExMDA0NDc4N30.Ul1_aydoSi5r9AkhR4M9-6CyCbG3uEsWv1hh7Hl_uy0",
-  table: "projects",
-  online: false,
-  busy: 0
-};
-var SYNC_TXT = "正在连接云端…";
+/* ===== 数据源：仓库同目录 data.json（GitHub Pages 同源读取，无需数据库） ===== */
+var DB = { url: "data.json", online: false, busy: 0 };
+var SYNC_TXT = "正在载入数据…";
 function setSync(t){ SYNC_TXT = t; updateEditHint(); }
-function dbHeaders(extra){
-  var h = { "apikey": DB.key, "Authorization": "Bearer " + DB.key, "Content-Type": "application/json" };
-  if(extra) for(var k in extra) h[k] = extra[k];
-  return h;
-}
-function dbReq(path, opt){
-  opt = opt || {};
-  DB.busy++;
-  return fetch(DB.url + "/rest/v1/" + path, {
-    method: opt.method || "GET",
-    headers: dbHeaders(opt.headers),
-    body: opt.body ? JSON.stringify(opt.body) : undefined
-  }).then(function(r){
-    DB.busy--;
-    if(!r.ok){
-      return r.text().then(function(t){ throw new Error(r.status + " " + t.slice(0, 120)); });
-    }
-    if(opt.raw) return r.text();
-    return r.json().catch(function(){ return null; });
-  }, function(e){ DB.busy--; throw e; });
-}
 function dbLoadAll(){
-  return dbReq(DB.table + "?select=key,payload&order=updated_at.asc");
-}
-function dbSaveRow(p){
-  var body = {};
-  body.key = keyOf(p);
-  body.payload = p;
-  body.updated_at = new Date().toISOString();
-  return dbReq(DB.table + "?on_conflict=key", {
-    method: "POST",
-    headers: { "Prefer": "resolution=merge-duplicates,return=minimal" },
-    body: body, raw: true
+  DB.busy++;
+  return fetch(DB.url + "?t=" + Date.now(), { cache: "no-store" }).then(function(r){
+    DB.busy--;
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    return r.json();
+  }, function(e){ DB.busy--; throw e; }).then(function(j){
+    var arr = Array.isArray(j) ? j : (j && Array.isArray(j.projects) ? j.projects : null);
+    if(!arr) throw new Error("data.json 不是项目数组");
+    return arr.map(function(p){ return { payload: p }; });
   });
 }
-function dbDelRow(p){
-  return dbReq(DB.table + "?key=eq." + encodeURIComponent(keyOf(p)), { method: "DELETE", raw: true });
-}
-function dbReplaceAll(arr){
-  return dbReq(DB.table + "?key=not.is.null", { method: "DELETE", raw: true }).then(function(){
-    if(!arr.length) return null;
-    var body = arr.map(function(p){
-      return { key: keyOf(p), payload: p, updated_at: new Date().toISOString() };
-    });
-    return dbReq(DB.table, { method: "POST", headers: { "Prefer": "return=minimal" }, body: body, raw: true });
-  });
-}
+/* 页面内编辑只写本机草稿；发布靠「导出 data.json」后上传仓库 */
 function keyOf(p){
   if(!p.uid){
     p.uid = (p.code ? String(p.code) : "r" + (p.no || 0)) + "-" + Math.random().toString(36).slice(2, 7);
@@ -780,70 +744,116 @@ function sortByNo(){
   });
 }
 
-/* ===== 本地缓存（离线兜底） ===== */
-var KEY = "pt-board-data-v1";
-var ORIGINAL = null;
+/* ===== 本机草稿缓存（离线兜底） + 云端 = 仓库 data.json ===== */
+var KEY = "pt-board-data-v1";     // 本机草稿（未发布的修改）
+var ORIGINAL = null;              // 内置原表，最后兜底
+var DIRTY = false;                // 本机是否有未发布的修改
 function saveLocal(){
   try{ localStorage.setItem(KEY, JSON.stringify(DATA)); }catch(e){}
 }
-function saveData(){
-  saveLocal();
-  updateEditHint();
-}
-function loadData(){
-  ORIGINAL = JSON.parse(JSON.stringify(DATA));
+function readLocal(){
   try{
     var raw = localStorage.getItem(KEY);
-    if(raw){
-      var arr = JSON.parse(raw);
-      if(Array.isArray(arr) && arr.length) DATA = arr;
-    }
+    if(raw){ var arr = JSON.parse(raw); if(Array.isArray(arr) && arr.length) return arr; }
   }catch(e){}
+  return null;
+}
+function clearLocal(){ try{ localStorage.removeItem(KEY); }catch(e){} }
+function saveData(){
+  saveLocal();
+  DIRTY = true;
+  updateEditHint();
+}
+function applyRows(rows){
+  DATA = rows.map(function(r){ return r.payload; });
+  ensureUids();
+  sortByNo();
+}
+function loadData(){
+  ORIGINAL = JSON.parse(JSON.stringify(DATA));   // 内置原表，仅作最后兜底
+  var draft = readLocal();                       // 先取本机草稿（可能比云端新，比如之前离线新增的）
+  if(draft){ DATA = JSON.parse(JSON.stringify(draft)); DIRTY = true; }
   ensureUids();
   sortByNo();
   updateEditHint();
-  cloudSync(true);
+  reloadCloud(true);
 }
-function cloudSync(initial){
-  setSync("正在连接云端…");
+/* 方案A：云端（仓库 data.json）优先。打开即拉 data.json，作为唯一权威数据源；
+   本机草稿只在其条数更多时才顶上来，避免把本机多出来的数据冲掉 */
+function reloadCloud(initial){
+  setSync("正在载入 data.json…");
   dbLoadAll().then(function(rows){
-    if(!rows || !rows.length){
-      // 云端还是空表：把当前数据整份初始化上去
-      return dbReplaceAll(DATA).then(function(){
-        DB.online = true;
-        setSync("云端已初始化 · " + DATA.length + " 条");
-      });
+    var remote = rows.map(function(r){ return r.payload; });
+    var draft = readLocal();
+    if(draft && draft.length > remote.length){
+      DATA = JSON.parse(JSON.stringify(draft));      // 本机多于云端：保留本机，提示去发布
+      DIRTY = true;
+      setSync("本机 " + DATA.length + " 条 · 云端 " + remote.length + " 条，未发布 → 请导出 data.json 发布");
+    }else{
+      DATA = JSON.parse(JSON.stringify(remote));
+      ensureUids(); sortByNo();
+      if(draft) clearLocal();
+      DIRTY = false;
+      setSync("已载入 data.json");
     }
-    DATA = rows.map(function(r){ return r.payload; });
-    ensureUids();
-    sortByNo();
-    saveLocal();
+    DB.online = true;
     if(!initial){ state.cust = state.pm = state.stage = state.pri = state.year = state.month = ""; }
     refreshSelects();
     buildRange();
     render();
-    DB.online = true;
-    setSync("云端已同步 · " + DATA.length + " 条");
+    updateEditHint();
   }).catch(function(e){
     DB.online = false;
-    setSync("离线（本机缓存中）");
+    var draft = readLocal();
+    if(draft) DATA = JSON.parse(JSON.stringify(draft));
+    ensureUids();
+    sortByNo();
+    refreshSelects();
+    buildRange();
+    render();
+    setSync("未取到 data.json（" + String(e.message || e).slice(0, 20) + "）· 当前用本机数据");
   });
 }
+/* 导出 data.json：下载后上传到仓库根目录覆盖同名文件，全员刷新即看到最新 */
+function publishJson(){
+  var json = JSON.stringify(DATA, null, 2);
+  var blob = new Blob([json], { type: "application/json" });
+  var a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "data.json";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(function(){ URL.revokeObjectURL(a.href); }, 3000);
+  setSync("已导出 data.json · 上传到仓库根目录即全员可见");
+}
+/* 导入本地 JSON（换成别人发来的那份，或恢复历史版本） */
+function importJson(file){
+  var fr = new FileReader();
+  fr.onload = function(){
+    try{
+      var j = JSON.parse(String(fr.result));
+      var arr = Array.isArray(j) ? j : (j && Array.isArray(j.projects) ? j.projects : null);
+      if(!arr || !arr.length) throw new Error("不是项目数组");
+      DATA = JSON.parse(JSON.stringify(arr));
+      ensureUids(); sortByNo();
+      saveData();
+      refreshSelects(); buildRange(); render();
+      setSync("已导入（本机草稿）· 需导出 data.json 发布");
+    }catch(e){
+      alert("导入失败：" + String(e.message || e));
+    }
+  };
+  fr.readAsText(file, "utf-8");
+}
 function afterWrite(promise, label){
-  setSync("正在保存…");
-  promise.then(function(){
-    DB.online = true;
-    setSync(label || "已保存到云端");
-  }).catch(function(e){
-    DB.online = false;
-    setSync("保存失败，已存本机：" + String(e.message || e).slice(0, 40));
-  });
+  setSync(label || "已存本机草稿 · 导出 data.json 上传仓库后全员可见");
 }
 function updateEditHint(){
   var h = el("editHint");
   if(!h) return;
-  h.textContent = SYNC_TXT + " · " + DATA.length + " 条";
-  h.className = "msg" + (DB.online ? " on" : " off");
+  h.textContent = SYNC_TXT + " · " + DATA.length + " 条" + (DIRTY ? " · 本机未发布" : "");
+  h.className = "msg" + (DIRTY ? " off" : (DB.online ? " on" : " off"));
 }
 
 /* ===== 编辑 / 删除 ===== */
@@ -936,7 +946,7 @@ function saveEditor(){
   }
   closeEditor();
   saveData();
-  afterWrite(dbSaveRow(target), "已保存到云端");
+  afterWrite(null, "已存本机草稿 · 导出 data.json 上传仓库后全员可见");
   refreshSelects();
   buildRange();
   render();
@@ -944,11 +954,11 @@ function saveEditor(){
 }
 function deleteRow(p){
   if(!p) return;
-  if(!confirm("确认删除「" + (p.name || p.code) + "」？删除会同步到云端，所有人都会看不到这条。")) return;
+  if(!confirm("确认删除「" + (p.name || p.code) + "」？删除只写本机草稿，导出 data.json 上传仓库后其他人才看不到。")) return;
   DATA = DATA.filter(function(q){ return q !== p; });
   closeEditor();
   saveData();
-  afterWrite(dbDelRow(p), "已从云端删除");
+  afterWrite(null, "已在本机删除 · 发布后全员生效");
   refreshSelects();
   buildRange();
   render();
@@ -958,13 +968,14 @@ function findRow(key){
   return DATA.filter(function(p){ return (p.code || String(p.no)) === key; })[0];
 }
 function resetData(){
-  if(!confirm("还原为最初录入的原表数据？云端和所有人的数据都会被覆盖。")) return;
-  try{ localStorage.removeItem(KEY); }catch(e){}
+  if(!confirm("还原为最初录入的原表数据？会清掉本机草稿，需重新导出 data.json 发布才影响他人。")) return;
+  clearLocal();
   if(ORIGINAL) DATA = JSON.parse(JSON.stringify(ORIGINAL));
   ensureUids();
   state.cust = state.pm = state.stage = state.pri = state.year = state.month = "";
+  DIRTY = false;
   saveLocal();
-  afterWrite(dbReplaceAll(DATA), "已覆盖云端原表");
+  setSync("已还原内置原表（未发布）");
   refreshSelects();
   buildRange();
   render();
@@ -1086,12 +1097,23 @@ el("todayBtn").addEventListener("click", function(){
 el("exportBtn").addEventListener("click", exportExcel);
 el("addBtn").addEventListener("click", function(){ openEditor(null); });
 el("resetBtn").addEventListener("click", resetData);
-el("syncBtn").addEventListener("click", function(){ cloudSync(true); });
+el("syncBtn").addEventListener("click", function(){
+  if(DIRTY && !confirm("将丢弃本机未发布的修改，重新拉取 data.json，继续吗？")) return;
+  clearLocal(); DIRTY = false;
+  reloadCloud(false);
+});
+el("publishBtn").addEventListener("click", publishJson);
+el("importBtn").addEventListener("click", function(){ el("importFile").click(); });
+el("importFile").addEventListener("change", function(e){
+  if(e.target.files && e.target.files[0]) importJson(e.target.files[0]);
+  e.target.value = "";
+});
 var lastFocusSync = Date.now();
 window.addEventListener("focus", function(){
   if(Date.now() - lastFocusSync < 15000) return;
   lastFocusSync = Date.now();
-  if(!DB.busy) cloudSync(true);
+  if(DB.busy || DIRTY) return;   // 本机有未发布修改时不去动数据
+  reloadCloud(false);
 });
 el("mSave").addEventListener("click", saveEditor);
 el("mCancel").addEventListener("click", closeEditor);
