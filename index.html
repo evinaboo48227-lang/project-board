@@ -258,7 +258,7 @@ table.full td.nowrap{white-space:nowrap;}
   <div><b>断网兜底</b>：网络异常时页面显示最近一次本机缓存（只读），恢复网络后点「重新载入」即可；实时同步以云端为准，同一行若两人同时编辑，后保存的内容会覆盖先保存的。</div>
   <div><b>数据口径</b>：内容按全项目部项目跟踪总览表逐格录入，健康状态默认沿用原表标记；勾选「按日期规则重算状态」后改为自动判定——无计划完成日期判绿，距完成 ≤3 天且进度 &lt;100% 判红，≤7 天判黄，其余判绿，已过期为红。</div>
   <div><b>导出的 Excel</b>：导出为带底色的 .xls 快照（Excel / WPS 可直接打开），只含项目明细，不含甘特图。</div>
-  <div><b>遮档说明</b>：原表中「主要风险/卡点」第 1 行有一段被行高遮挡、日期列（立项会 / 设计评审 / 试产准备会）全为空，已按可见内容录入。</div>
+  <div><b>数据来源</b>：已按 2026-12-17 的《全项目部项目跟踪表_1125》同步 46 条；原表中显示为“/”的无日期节点按空值处理，第 3 行健康状态公式报错时看板标记为未标注。</div>
 </div>
 
 <div id="tip" hidden></div>
@@ -358,6 +358,13 @@ function computedHealth(p){
   if(remain <= 3) return {key:"red", label:"红预警"};
   if(remain <= 7) return {key:"yellow", label:"黄关注"};
   return {key:"green", label:"绿正常"};
+}
+function hasProg(p){
+  if(!p || p.prog === "" || p.prog === null || p.prog === undefined) return false;
+  return isFinite(Number(p.prog));
+}
+function progLabel(p, emptyText){
+  return hasProg(p) ? (Number(p.prog) + "%") : (emptyText || "—");
 }
 function statusOf(p, auto){
   if(!auto){
@@ -588,7 +595,7 @@ function detailFields(p, s){
     ["自研/代工", p.mode], ["业务", p.biz], ["项目经理", p.pm], ["项目阶段", p.stage],
     ["优先级", p.pri || "—"], ["开始日期", p.start || "—"], ["计划完成日期", p.end || "—"],
     ["立项会时间", p.kickoff || "—"], ["设计评审时间", p.review || "—"], ["试产准备会时间", p.trial || "—"],
-    ["当前进度", p.prog == null ? "未填" : p.prog + "%"], ["健康状态", s.label],
+    ["当前进度", progLabel(p, "未填")], ["健康状态", s.label],
     ["主要风险/卡点", p.risk || "—"], ["下一步关键节点", p.next || "—"], ["追办事项", p.follow || "—"],
     ["追办事项预计完成日期", p.followDate || "—"], ["并行项目/同负责人在途项目", parallelInfo(p).text], ["备注", p.note || "—"]
   ];
@@ -620,7 +627,7 @@ function renderFull(rows){
     var par = parallelInfo(p);
     var cells = [p.no, p.code, p.name, p.cust, p.model, p.mode, p.biz, p.pm, p.stage, p.pri || "—",
       p.start || "—", p.end || "—", p.kickoff || "—", p.review || "—", p.trial || "—",
-      p.prog == null ? "—" : p.prog + "%", s.label, p.risk || "—", p.next || "—", p.follow || "—",
+      progLabel(p), s.label, p.risk || "—", p.next || "—", p.follow || "—",
       p.followDate || "—", par.text, p.note || "—"];
     return '<tr class="h-' + s.key + '">' +
       cells.map(function(v, i){
@@ -1072,7 +1079,7 @@ function exportExcel(){
   var body = rows.map(function(p){
     var s = statusOf(p, state.auto);
     var vals = [p.no, p.code, p.name, p.cust, p.model, p.mode, p.biz, p.pm, p.stage, p.pri || "",
-      p.start, p.end, p.kickoff, p.review, p.trial, p.prog == null ? "" : p.prog + "%", s.label,
+      p.start, p.end, p.kickoff, p.review, p.trial, hasProg(p) ? (Number(p.prog) + "%") : "", s.label,
       p.risk, p.next, p.follow, p.followDate, parallelInfo(p).text, p.note];
     return '<tr>' + vals.map(function(v, i){
       var style = "background:" + fill[s.key] + ";border:1px solid #BFBFBF;padding:4px 6px;vertical-align:middle";
@@ -1105,7 +1112,7 @@ function showTip(no, x, y){
     ["客户", esc(p.cust) + " · " + esc(p.stage)],
     ["起止", (p.start || "—") + " → " + (p.end || "—")],
     ["工期", dur == null ? "未排期" : dur + " 天"],
-    ["进度", p.prog == null ? "未填" : p.prog + "%"],
+    ["进度", progLabel(p, "未填")],
     ["状态", esc(s.label)]
   ];
   var tip = el("tip");
